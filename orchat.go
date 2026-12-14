@@ -4,7 +4,15 @@
 //
 //	orchat                     interactive chat
 //	orchat prompt...           one turn, print reply, exit
-//	somecmd | orchat           prompts (one per line) on stdin
+//	somecmd | orchat           interactive, messages read from stdin
+//	somecmd | orchat -lines    one message per line (pipelines)
+//
+// Interactive input is read as *messages*: consecutive lines, sent when you
+// enter a blank line (or Ctrl-D).  This is what lets you paste a multi-line
+// block -- e.g. the output of a failing rc command -- as a single message,
+// whether the shell window is a rio window or an acme win(1) window.  A
+// "you> " prompt (and ".. " for continuation lines) always shows where orchat
+// is reading.  With -lines, each line is its own message (the old behaviour).
 //
 // Flags:
 //
@@ -12,8 +20,9 @@
 //	-system text         system prompt
 //	-reasoning level     off|low|medium|high (default high)
 //	-noreasoning         hide the model's reasoning stream
-//	-noexec              disable both tools (no run_rc, no web_search)
+//	-noexec              disable all tools (no run_rc, no edit, no web_search)
 //	-rounds n            max tool rounds per turn (default 64)
+//	-lines               one message per line (pipelines); no prompts
 //	-log file            append a structured log of the session
 //	-v                   also echo log lines to stderr
 //
@@ -116,8 +125,12 @@ accurate Plan 9 / 9front context and outweigh your Linux/Bash training. Prefer
 official sources: 9front.org, man.9front.org, fqa.9front.org, cat-v.org,
 github.com/9front, and the 9fans archives. Search first, then act.
 
-You can run shell commands with run_rc (it runs rc -c on this machine) and search
-the web with web_search. Verify against the system (run_rc) and against sources
+You can run shell commands with run_rc (it runs rc -c on this machine), edit
+files with the edit tool, and search the web with web_search. To change a file,
+prefer the edit tool: it replaces an exact string with another (no regular
+expression and no shell quoting), so text containing Go punctuation or rc
+metacharacters passes through literally. Use run_rc to read files (grep, cat,
+sed -n) before editing. Verify against the system (run_rc) and against sources
 (web_search) rather than trusting memory. Keep commands simple and safe. Report
 output faithfully.`
 
@@ -150,6 +163,7 @@ var searchClient = &http.Client{
 // toASCII is set from -ascii: when true, streamed text is transliterated so
 // Plan 9's default fonts can render it.
 var toASCII = true
+var oneLine = flag.Bool("lines", false, "read one message per line (pipelines); disables paste-as-one-message and prompts")
 
 // xlat is a streaming, rune-safe transliterator.  A multi-byte rune can be
 // split across SSE deltas, so incomplete trailing bytes are held back until
@@ -340,13 +354,51 @@ func rcTool() tool {
 	}
 }
 
+// editTool describes the edit tool: exact-string file editing driven by sam(1).
+func editTool() tool {
+	return tool{
+		Type: "function",
+		Function: toolFunction{
+			Name: "edit",
+			Description: "Edit a text file on the local Plan 9 machine by exact string replacement, performed with the sam(1) editor. " +
+				"PREFER this over run_rc for changing files: it needs no regular expression and no shell quoting, so text full of " +
+				"Go's (){}*.= and / passes through literally. Give the exact existing text (copy it byte-for-byte, including " +
+				"indentation) as old, and the replacement as new. By default old must match exactly once; otherwise nothing is " +
+				"written. Set all=true to replace every occurrence. After writing, the file is re-read and the change verified, " +
+				"and a small diff is returned so you can see what happened. Use run_rc to read files (grep/cat) before editing.",
+			Parameters: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"file": map[string]any{
+						"type":        "string",
+						"description": "path of the file to edit, e.g. '/usr/glenda/soper/gofun/orchat.go'",
+					},
+					"old": map[string]any{
+						"type":        "string",
+						"description": "the exact existing text to replace; matched literally, byte-for-byte (must be non-empty)",
+					},
+					"new": map[string]any{
+						"type":        "string",
+						"description": "the replacement text (may be empty to delete the matched text)",
+					},
+					"all": map[string]any{
+						"type":        "boolean",
+						"description": "replace every occurrence of old (default false: require exactly one)",
+					},
+				},
+				"required": []string{"file", "old", "new"},
+			},
+		},
+	}
+}
+
 func main() {
 	model := flag.String("model", envOr("OPENROUTER_MODEL", "deepseek/deepseek-v4.1-flash"), "OpenRouter model id")
 	system := flag.String("system", defaultSystem, "system prompt")
 	effort := flag.String("reasoning", "high", "reasoning effort: off|low|medium|high")
 	hideReason := flag.Bool("noreasoning", false, "hide the reasoning stream")
 	ascii := flag.Bool("ascii", true, "transliterate typographic Unicode to ASCII (for Plan 9 fonts); -ascii=false keeps raw UTF-8")
-	noexec := flag.Bool("noexec", false, "disable the run_rc tool")
+	noexec := flag.Bool("noexec", false, "disable all tools (run_rc, edit, web_search)")
 	logPath := flag.String("log", "", "append a structured session log to this file")
 	verbose := flag.Bool("v", false, "echo log lines to stderr too")
 	rounds := flag.Int("rounds", maxToolRounds, "max tool rounds per turn")
@@ -370,7 +422,7 @@ func main() {
 
 	var tools []tool
 	if !*noexec {
-		tools = []tool{searchTool(), rcTool()}
+		tools = []tool{searchTool(), rcTool(), editTool()}
 	}
 	toASCII = *ascii
 
@@ -410,21 +462,17 @@ func main() {
 		return
 	}
 
-	console := isConsole()
 	in := bufio.NewReader(os.Stdin)
 	for {
-		if console {
-			fmt.Fprint(os.Stderr, "you> ")
-		}
-		line, err := in.ReadString('\n')
-		line = strings.TrimRight(line, "\r\n")
+		line, err := readMessage(in)
 		if err != nil && line == "" {
-			if console {
-				fmt.Fprintln(os.Stderr)
-			}
+			fmt.Fprintln(os.Stderr) // EOF (Ctrl-D / window closed)
 			break
 		}
 		if strings.TrimSpace(line) == "" {
+			if err != nil {
+				break
+			}
 			continue
 		}
 		switch strings.ToLower(strings.TrimSpace(line)) {
@@ -443,6 +491,57 @@ func main() {
 			continue
 		}
 		fmt.Println()
+	}
+}
+
+// readMessage reads one user message: consecutive lines joined by newlines,
+// terminated by a blank line or EOF.  This is what makes multi-line *paste*
+// work -- whether orchat runs in a rio window (stdin is the window console)
+// or an acme win window (stdin is a pipe fed by win(1)); the reader does not
+// care how the terminal chunks the paste.  Type a message and press Enter
+// twice (a blank line) to send it; Ctrl-D (or closing the window) also sends
+// what is pending, then ends the session.
+//
+// A "you> " prompt is printed for the first line and ".. " for each
+// continuation line, so it is always visible where orchat is reading.  The
+// prompts go to stderr, keeping stdout clean.
+//
+// Run with -lines for the old behaviour (one message per line), which suits
+// `cmd | orchat` pipelines and cannot show prompts.
+func readMessage(in *bufio.Reader) (string, error) {
+	if *oneLine {
+		line, err := in.ReadString('\n')
+		return strings.TrimRight(line, "\r\n"), err
+	}
+	var b strings.Builder
+	first := true
+	for {
+		if first {
+			fmt.Fprint(os.Stderr, "you> ")
+		} else {
+			fmt.Fprint(os.Stderr, ".. ")
+		}
+		line, err := in.ReadString('\n')
+		line = strings.TrimRight(line, "\r\n")
+		if first && err != nil && line == "" {
+			return "", err // EOF before any input
+		}
+		first = false
+		if strings.TrimSpace(line) == "" {
+			// Blank line terminates the message (unless EOF also arrived,
+			// in which case hand back what we have and let the caller end).
+			if err != nil {
+				return b.String(), nil
+			}
+			return b.String(), nil
+		}
+		if b.Len() > 0 {
+			b.WriteByte('\n')
+		}
+		b.WriteString(line)
+		if err != nil {
+			return b.String(), nil
+		}
 	}
 }
 
@@ -733,6 +832,8 @@ func dispatchTool(key string, tc toolCall) toolResult {
 		return runSearch(key, tc)
 	case "run_rc":
 		return runRC(tc)
+	case "edit":
+		return runEdit(tc)
 	default:
 		return toolResult{"[" + tc.Function.Name + "] ?", "error: unknown tool " + tc.Function.Name}
 	}
@@ -856,13 +957,213 @@ func runRC(tc toolCall) toolResult {
 	return toolResult{"[run_rc] " + cmd, out}
 }
 
-// isConsole reports whether stdin is the terminal.  Plan 9's os package sets
-// ModeCharDevice for files served by the console device (#c); os.Stdin.Stat
-// fstat()s the fd.  Used only to decide whether to print prompts.
-func isConsole() bool {
-	fi, err := os.Stdin.Stat()
-	return err == nil && fi.Mode()&os.ModeCharDevice != 0
+// editTimeout bounds a single edit operation (sam plus the verify reread).
+const editTimeout = 20 * time.Second
+
+// runEdit performs an exact-string replacement on a file using sam(1).
+//
+// The approach avoids regular expressions entirely: we locate the literal
+// occurrences in Go, convert each to a rune-character range, and hand sam a
+// script of `#start,#end r <replacement-file>` commands (sam counts characters
+// as runes).  Edits are emitted from the end of the file backwards so that
+// earlier character addresses remain valid.  Afterwards the file is re-read and
+// compared against the intended result; a mismatch is reported as an error.
+func runEdit(tc toolCall) toolResult {
+	var args struct {
+		File string `json:"file"`
+		Old  string `json:"old"`
+		New  string `json:"new"`
+		All  bool   `json:"all"`
+	}
+	if err := json.Unmarshal([]byte(tc.Function.Arguments), &args); err != nil {
+		return toolResult{"[edit] ?", "error: bad arguments: " + err.Error()}
+	}
+	if strings.TrimSpace(args.File) == "" {
+		return toolResult{"[edit] ?", "error: empty file"}
+	}
+	trace := "[edit] " + args.File
+	if args.Old == "" {
+		return toolResult{trace, "error: old is empty; refusing (this tool never rewrites a whole file blindly)"}
+	}
+
+	data, err := os.ReadFile(args.File)
+	if err != nil {
+		return toolResult{trace, "error: " + err.Error()}
+	}
+	before := string(data)
+
+	// Locate every literal occurrence.
+	var starts []int
+	for i := 0; i+len(args.Old) <= len(before); {
+		j := strings.Index(before[i:], args.Old)
+		if j < 0 {
+			break
+		}
+		starts = append(starts, i+j)
+		i += j + len(args.Old)
+	}
+	switch {
+	case len(starts) == 0:
+		return toolResult{trace, "error: old text not found; nothing was written. Copy the text exactly as it appears."}
+	case len(starts) > 1 && !args.All:
+		return toolResult{trace, fmt.Sprintf(
+			"error: old text matches %d times; nothing was written. Include more surrounding text to make it unique, or set all=true.",
+			len(starts))}
+	}
+
+	// Replacement text -> temp file (sam reads it with `r`).
+	rep, terr := os.CreateTemp("", "orchat-edit-new")
+	if terr != nil {
+		return toolResult{trace, "error: " + terr.Error()}
+	}
+	defer os.Remove(rep.Name())
+	if _, werr := rep.WriteString(args.New); werr != nil {
+		rep.Close()
+		return toolResult{trace, "error: " + werr.Error()}
+	}
+	rep.Close()
+
+	// Rune-character ranges [a,b), newest first.
+	type span struct{ a, b int }
+	spans := make([]span, 0, len(starts))
+	oldRunes := utf8.RuneCountInString(args.Old)
+	for _, s := range starts {
+		a := utf8.RuneCountInString(before[:s])
+		spans = append(spans, span{a, a + oldRunes})
+	}
+	var script strings.Builder
+	for k := len(spans) - 1; k >= 0; k-- {
+		fmt.Fprintf(&script, "#%d,#%d r %s\n", spans[k].a, spans[k].b, rep.Name())
+	}
+	script.WriteString("w\nq\n")
+
+	// sam script -> temp file, fed to `sam -d <file>` on stdin.
+	scr, serr := os.CreateTemp("", "orchat-edit-script")
+	if serr != nil {
+		return toolResult{trace, "error: " + serr.Error()}
+	}
+	defer os.Remove(scr.Name())
+	if _, werr := scr.WriteString(script.String()); werr != nil {
+		scr.Close()
+		return toolResult{trace, "error: " + werr.Error()}
+	}
+	scr.Close()
+	scrIn, oerr := os.Open(scr.Name())
+	if oerr != nil {
+		return toolResult{trace, "error: " + oerr.Error()}
+	}
+	defer scrIn.Close()
+
+	// Capture sam output to a file, not a pipe (same reasoning as run_rc).
+	out, cerr := os.CreateTemp("", "orchat-edit-out")
+	if cerr != nil {
+		return toolResult{trace, "error: " + cerr.Error()}
+	}
+	defer os.Remove(out.Name())
+
+	ctx, cancel := context.WithTimeout(context.Background(), editTimeout)
+	defer cancel()
+	c := exec.CommandContext(ctx, envOr("ORCHAT_SAM", "sam"), "-d", args.File)
+	c.Env = cleanEnv()
+	c.Stdin = scrIn
+	c.Stdout = out
+	c.Stderr = out
+	runErr := c.Run()
+	out.Seek(0, io.SeekStart)
+	samOut, _ := io.ReadAll(out)
+	out.Close()
+
+	if ctx.Err() == context.DeadlineExceeded {
+		return toolResult{trace, fmt.Sprintf("error: sam timed out after %s", editTimeout)}
+	}
+
+	// Re-read and verify against the intended result.
+	afterData, rerr := os.ReadFile(args.File)
+	if rerr != nil {
+		return toolResult{trace, "error: reading back: " + rerr.Error()}
+	}
+	after := string(afterData)
+	expected := before
+	if args.All {
+		expected = strings.ReplaceAll(before, args.Old, args.New)
+	} else {
+		expected = strings.Replace(before, args.Old, args.New, 1)
+	}
+	if after != expected {
+		detail := strings.TrimSpace(string(samOut))
+		if runErr != nil {
+			detail = runErr.Error() + "; " + detail
+		}
+		if detail != "" {
+			detail = " (sam said: " + truncate(detail, 300) + ")"
+		}
+		return toolResult{trace, "error: file did not change as intended; sam output did not match the requested edit" + detail}
+	}
+
+	n := len(starts)
+	plural := "occurrence"
+	if n != 1 {
+		plural = "occurrences"
+	}
+	summary := fmt.Sprintf("ok: replaced %d %s; %d bytes -> %d bytes\n%s", n, plural, len(before), len(after), editDiff(before, after))
+	if len(summary) > toolMaxOut {
+		summary = summary[:toolMaxOut] + "\n...(truncated)"
+	}
+	return toolResult{trace, summary}
 }
+
+// editDiff renders the changed region of an edit as a compact, line-oriented
+// diff, with up to context lines of surrounding text.  It compares before and
+// after, trimming the common prefix and suffix, and shows the differing lines.
+func editDiff(before, after string) string {
+	if before == after {
+		return "(no change)"
+	}
+	// Common prefix (bytes).
+	p := 0
+	for p < len(before) && p < len(after) && before[p] == after[p] {
+		p++
+	}
+	// Common suffix (bytes), not overlapping the prefix.
+	s := 0
+	for s < len(before)-p && s < len(after)-p && before[len(before)-1-s] == after[len(after)-1-s] {
+		s++
+	}
+	// Expand p and s to line boundaries.
+	lineStart := strings.LastIndexByte(before[:p], '\n') + 1
+	oldEnd := len(before) - s
+	newEnd := len(after) - s
+	if nl := strings.IndexByte(before[oldEnd:], '\n'); nl >= 0 {
+		oldEnd += nl + 1
+	} else {
+		oldEnd = len(before)
+	}
+	if nl := strings.IndexByte(after[newEnd:], '\n'); nl >= 0 {
+		newEnd += nl + 1
+	} else {
+		newEnd = len(after)
+	}
+
+	var b strings.Builder
+	b.WriteString("--- old\n")
+	for _, ln := range splitKeepNL(before[lineStart:oldEnd]) {
+		b.WriteString("-" + trimNL(ln) + "\n")
+	}
+	b.WriteString("+++ new\n")
+	for _, ln := range splitKeepNL(after[lineStart:newEnd]) {
+		b.WriteString("+" + trimNL(ln) + "\n")
+	}
+	return strings.TrimRight(b.String(), "\n")
+}
+
+func splitKeepNL(s string) []string {
+	if s == "" {
+		return nil
+	}
+	return strings.SplitAfter(s, "\n")
+}
+
+func trimNL(s string) string { return strings.TrimSuffix(s, "\n") }
 
 // cleanEnv returns os.Environ() with rc function exports (fn#*) removed.
 func cleanEnv() []string {
