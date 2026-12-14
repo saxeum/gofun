@@ -1,0 +1,294 @@
+// orchat - multi-turn chat client for OpenRouter, with an rc tool.
+//
+// Usage:
+//
+//	orchat                     interactive chat
+//	orchat prompt...           one turn, print reply, exit
+//	somecmd | orchat           prompts (one per line) on stdin
+//
+// Flags:
+//
+//	-model id      model (default deepseek/deepseek-v4.1-flash)
+//	-system text   system prompt (default: a Plan 9 assistant that can run rc)
+//	-noexec        disable the run_rc tool (model may still ask, nothing runs)
+//	-raw           print only replies, no "ai:" label
+//
+// The model may call the run_rc tool to execute an rc command on this
+// machine; the output is fed back and the conversation continues.
+// Reads $OPENROUTER_API_KEY (and optional $OPENROUTER_MODEL, $ORCHAT_RC).
+package main
+
+import (
+	"bufio"
+	"bytes"
+	"encoding/json"
+	"flag"
+	"fmt"
+	"io"
+	"net/http"
+	"os"
+	"os/exec"
+	"strings"
+	"time"
+)
+
+const endpoint = "https://openrouter.ai/api/v1/chat/completions"
+
+const defaultSystem = `You are a helpful assistant running on the Plan 9 operating system.
+You can run shell commands by calling the run_rc tool: it executes an rc(1)
+command line with /bin/rc and returns its combined output. Use it when a
+question requires inspecting or changing the local system. Keep commands
+simple and safe. Report command output faithfully.`
+
+// maxToolRounds bounds tool-call rounds per turn, so a looping model can't run
+// forever.
+const maxToolRounds = 8
+
+var client = &http.Client{Timeout: 120 * time.Second}
+
+type toolCall struct {
+	ID       string `json:"id"`
+	Type     string `json:"type"`
+	Function struct {
+		Name      string `json:"name"`
+		Arguments string `json:"arguments"`
+	} `json:"function"`
+}
+
+type msg struct {
+	Role       string     `json:"role"`
+	Content    string     `json:"content"`
+	ToolCalls  []toolCall `json:"tool_calls,omitempty"`
+	ToolCallID string     `json:"tool_call_id,omitempty"`
+}
+
+type request struct {
+	Model    string `json:"model"`
+	Messages []msg  `json:"messages"`
+	Tools    []tool `json:"tools,omitempty"`
+}
+
+type tool struct {
+	Type     string       `json:"type"`
+	Function toolFunction `json:"function"`
+}
+
+type toolFunction struct {
+	Name        string         `json:"name"`
+	Description string         `json:"description"`
+	Parameters  map[string]any `json:"parameters"`
+}
+
+type response struct {
+	Choices []struct {
+		Message msg `json:"message"`
+	} `json:"choices"`
+	Error *struct {
+		Message string `json:"message"`
+		Code    int    `json:"code"`
+	} `json:"error"`
+}
+
+func rcTool() tool {
+	return tool{
+		Type: "function",
+		Function: toolFunction{
+			Name:        "run_rc",
+			Description: "Run an rc(1) command line on the local Plan 9 machine and return its combined standard output and standard error.",
+			Parameters: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"command": map[string]any{
+						"type":        "string",
+						"description": "the rc command line to run, e.g. 'ls /usr/glenda'",
+					},
+				},
+				"required": []string{"command"},
+			},
+		},
+	}
+}
+
+func main() {
+	model := flag.String("model", envOr("OPENROUTER_MODEL", "deepseek/deepseek-v4.1-flash"), "OpenRouter model id")
+	system := flag.String("system", defaultSystem, "system prompt")
+	noexec := flag.Bool("noexec", false, "disable the run_rc tool")
+	raw := flag.Bool("raw", false, "print only replies, without labels")
+	flag.Parse()
+
+	key := os.Getenv("OPENROUTER_API_KEY")
+	if key == "" {
+		fatal("$OPENROUTER_API_KEY is empty")
+	}
+
+	var tools []tool
+	if !*noexec {
+		tools = []tool{rcTool()}
+	}
+
+	history := []msg{{Role: "system", Content: *system}}
+
+	// One-shot: prompt given as arguments.
+	if args := flag.Args(); len(args) > 0 {
+		history = append(history, msg{Role: "user", Content: strings.Join(args, " ")})
+		var err error
+		if history, err = converse(key, *model, history, tools); err != nil {
+			fatal("%v", err)
+		}
+		fmt.Println(history[len(history)-1].Content)
+		return
+	}
+
+	// Interactive / piped loop.
+	console := isConsole()
+	in := bufio.NewReader(os.Stdin)
+	for {
+		if console {
+			fmt.Fprint(os.Stderr, "you> ")
+		}
+		line, err := in.ReadString('\n')
+		line = strings.TrimRight(line, "\r\n")
+		if err != nil && line == "" {
+			if console {
+				fmt.Fprintln(os.Stderr)
+			}
+			break
+		}
+		if strings.TrimSpace(line) == "" {
+			continue
+		}
+		switch strings.ToLower(strings.TrimSpace(line)) {
+		case "quit", "exit", ":q":
+			return
+		}
+
+		before := len(history)
+		history = append(history, msg{Role: "user", Content: line})
+		history, err = converse(key, *model, history, tools)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "orchat: %v\n", err)
+			history = history[:before] // drop this failed turn entirely
+			continue
+		}
+		reply := history[len(history)-1].Content
+		if *raw {
+			fmt.Println(reply)
+		} else {
+			fmt.Println("ai: " + reply)
+		}
+	}
+}
+
+// converse runs one turn to completion, following any tool calls, and returns
+// the updated history (ending with the assistant's final message).
+func converse(key, model string, history []msg, tools []tool) ([]msg, error) {
+	for round := 0; round < maxToolRounds; round++ {
+		body, err := json.Marshal(request{Model: model, Messages: history, Tools: tools})
+		if err != nil {
+			return history, err
+		}
+		req, err := http.NewRequest("POST", endpoint, bytes.NewReader(body))
+		if err != nil {
+			return history, err
+		}
+		req.Header.Set("Authorization", "Bearer "+key)
+		req.Header.Set("Content-Type", "application/json")
+
+		resp, err := client.Do(req)
+		if err != nil {
+			return history, err
+		}
+		data, err := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		if err != nil {
+			return history, err
+		}
+
+		var r response
+		if err := json.Unmarshal(data, &r); err != nil {
+			return history, fmt.Errorf("%s: %s", resp.Status, data)
+		}
+		if r.Error != nil {
+			return history, fmt.Errorf("%s: %s", resp.Status, r.Error.Message)
+		}
+		if len(r.Choices) == 0 {
+			return history, fmt.Errorf("%s: no choices: %s", resp.Status, data)
+		}
+
+		m := r.Choices[0].Message
+		m.Content = strings.TrimSpace(m.Content)
+		history = append(history, m)
+
+		if len(m.ToolCalls) == 0 {
+			return history, nil
+		}
+
+		// Execute each requested tool call and feed the result back.
+		for _, tc := range m.ToolCalls {
+			out := runTool(tc)
+			fmt.Fprintf(os.Stderr, "[run_rc] %s\n", out.command)
+			history = append(history, msg{
+				Role:       "tool",
+				ToolCallID: tc.ID,
+				Content:    out.result,
+			})
+		}
+	}
+	return history, fmt.Errorf("stopped after %d tool rounds", maxToolRounds)
+}
+
+type toolResult struct {
+	command string
+	result  string
+}
+
+// runTool executes a run_rc tool call.
+func runTool(tc toolCall) toolResult {
+	var args struct {
+		Command string `json:"command"`
+	}
+	if err := json.Unmarshal([]byte(tc.Function.Arguments), &args); err != nil {
+		return toolResult{"", "error: bad arguments: " + err.Error()}
+	}
+	cmd := args.Command
+	if strings.TrimSpace(cmd) == "" {
+		return toolResult{"", "error: empty command"}
+	}
+
+	rc := envOr("ORCHAT_RC", "rc")
+	c := exec.Command(rc, "-c", cmd)
+	c.Stdin = nil
+	combined, err := c.CombinedOutput()
+	out := string(combined)
+	if err != nil {
+		out = fmt.Sprintf("(exit: %v)\n%s", err, out)
+	}
+	if out == "" {
+		out = "(no output)"
+	}
+	const max = 8000
+	if len(out) > max {
+		out = out[:max] + "\n…(truncated)"
+	}
+	return toolResult{cmd, out}
+}
+
+// isConsole reports whether stdin is the terminal.  Plan 9's os package sets
+// ModeCharDevice for files served by the console device (#c); os.Stdin.Stat
+// fstat()s the fd.  Used only to decide whether to print prompts.
+func isConsole() bool {
+	fi, err := os.Stdin.Stat()
+	return err == nil && fi.Mode()&os.ModeCharDevice != 0
+}
+
+func envOr(k, def string) string {
+	if v := os.Getenv(k); v != "" {
+		return v
+	}
+	return def
+}
+
+func fatal(format string, a ...any) {
+	fmt.Fprintf(os.Stderr, "orchat: "+format+"\n", a...)
+	os.Exit(1)
+}

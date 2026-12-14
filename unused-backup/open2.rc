@@ -1,0 +1,17 @@
+#!/bin/rc
+# open.rc - OpenRouter chat completion on 9front, via webfs/hget (there is no curl).
+# Needs: webfs running (profile starts it), $OPENROUTER_API_KEY set.
+# In the guest:  hget http://10.0.2.2:8099/open.rc > open.rc ; rc open.rc
+
+if(~ $#OPENROUTER_API_KEY 0){
+	echo open.rc: '$OPENROUTER_API_KEY' is empty >[1=2]
+	echo 'source your env first, e.g.  . $home/lib/private/env' >[1=2]
+	exit 'no api key'
+}
+
+hget -r 'Authorization: Bearer '$OPENROUTER_API_KEY \
+     -r 'Content-Type: application/json' \
+     -P \
+     https://openrouter.ai/api/v1/chat/completions <<'JSON'
+{"model":"deepseek/deepseek-v4.1-flash","messages":[{"role":"user","content":"hello"}]}
+JSON
