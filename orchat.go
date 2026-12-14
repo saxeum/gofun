@@ -4,7 +4,15 @@
 //
 //	orchat                     interactive chat
 //	orchat prompt...           one turn, print reply, exit
-//	somecmd | orchat           prompts (one per line) on stdin
+//	somecmd | orchat           interactive, messages read from stdin
+//	somecmd | orchat -lines    one message per line (pipelines)
+//
+// Interactive input is read as *messages*: consecutive lines, sent when you
+// enter a blank line (or Ctrl-D).  This is what lets you paste a multi-line
+// block -- e.g. the output of a failing rc command -- as a single message,
+// whether the shell window is a rio window or an acme win(1) window.  A
+// "you> " prompt (and ".. " for continuation lines) always shows where orchat
+// is reading.  With -lines, each line is its own message (the old behaviour).
 //
 // Flags:
 //
@@ -14,6 +22,7 @@
 //	-noreasoning         hide the model's reasoning stream
 //	-noexec              disable both tools (no run_rc, no web_search)
 //	-rounds n            max tool rounds per turn (default 64)
+//	-lines               one message per line (pipelines); no prompts
 //	-log file            append a structured log of the session
 //	-v                   also echo log lines to stderr
 //
@@ -150,6 +159,7 @@ var searchClient = &http.Client{
 // toASCII is set from -ascii: when true, streamed text is transliterated so
 // Plan 9's default fonts can render it.
 var toASCII = true
+var oneLine = flag.Bool("lines", false, "read one message per line (pipelines); disables paste-as-one-message and prompts")
 
 // xlat is a streaming, rune-safe transliterator.  A multi-byte rune can be
 // split across SSE deltas, so incomplete trailing bytes are held back until
@@ -410,21 +420,17 @@ func main() {
 		return
 	}
 
-	console := isConsole()
 	in := bufio.NewReader(os.Stdin)
 	for {
-		if console {
-			fmt.Fprint(os.Stderr, "you> ")
-		}
-		line, err := in.ReadString('\n')
-		line = strings.TrimRight(line, "\r\n")
+		line, err := readMessage(in)
 		if err != nil && line == "" {
-			if console {
-				fmt.Fprintln(os.Stderr)
-			}
+			fmt.Fprintln(os.Stderr) // EOF (Ctrl-D / window closed)
 			break
 		}
 		if strings.TrimSpace(line) == "" {
+			if err != nil {
+				break
+			}
 			continue
 		}
 		switch strings.ToLower(strings.TrimSpace(line)) {
@@ -443,6 +449,57 @@ func main() {
 			continue
 		}
 		fmt.Println()
+	}
+}
+
+// readMessage reads one user message: consecutive lines joined by newlines,
+// terminated by a blank line or EOF.  This is what makes multi-line *paste*
+// work -- whether orchat runs in a rio window (stdin is the window console)
+// or an acme win window (stdin is a pipe fed by win(1)); the reader does not
+// care how the terminal chunks the paste.  Type a message and press Enter
+// twice (a blank line) to send it; Ctrl-D (or closing the window) also sends
+// what is pending, then ends the session.
+//
+// A "you> " prompt is printed for the first line and ".. " for each
+// continuation line, so it is always visible where orchat is reading.  The
+// prompts go to stderr, keeping stdout clean.
+//
+// Run with -lines for the old behaviour (one message per line), which suits
+// `cmd | orchat` pipelines and cannot show prompts.
+func readMessage(in *bufio.Reader) (string, error) {
+	if *oneLine {
+		line, err := in.ReadString('\n')
+		return strings.TrimRight(line, "\r\n"), err
+	}
+	var b strings.Builder
+	first := true
+	for {
+		if first {
+			fmt.Fprint(os.Stderr, "you> ")
+		} else {
+			fmt.Fprint(os.Stderr, ".. ")
+		}
+		line, err := in.ReadString('\n')
+		line = strings.TrimRight(line, "\r\n")
+		if first && err != nil && line == "" {
+			return "", err // EOF before any input
+		}
+		first = false
+		if strings.TrimSpace(line) == "" {
+			// Blank line terminates the message (unless EOF also arrived,
+			// in which case hand back what we have and let the caller end).
+			if err != nil {
+				return b.String(), nil
+			}
+			return b.String(), nil
+		}
+		if b.Len() > 0 {
+			b.WriteByte('\n')
+		}
+		b.WriteString(line)
+		if err != nil {
+			return b.String(), nil
+		}
 	}
 }
 
@@ -854,14 +911,6 @@ func runRC(tc toolCall) toolResult {
 		out = out[:toolMaxOut] + "\n...(truncated)"
 	}
 	return toolResult{"[run_rc] " + cmd, out}
-}
-
-// isConsole reports whether stdin is the terminal.  Plan 9's os package sets
-// ModeCharDevice for files served by the console device (#c); os.Stdin.Stat
-// fstat()s the fd.  Used only to decide whether to print prompts.
-func isConsole() bool {
-	fi, err := os.Stdin.Stat()
-	return err == nil && fi.Mode()&os.ModeCharDevice != 0
 }
 
 // cleanEnv returns os.Environ() with rc function exports (fn#*) removed.
