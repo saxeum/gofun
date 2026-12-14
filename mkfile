@@ -29,6 +29,7 @@ help:VQ:
 	echo '  commit    commit the working tree; pass M'
 	echo '  branch    list all branches'
 	echo '  query     resolve a revision; pass Q'
+	echo '  guard     scan the tree for credentials (run before add)'
 	echo '  clean     remove transient files'
 	echo ''
 	echo 'examples (quote the assignment: = is an rc metacharacter):'
@@ -54,6 +55,7 @@ log:VQ:
 add:VQ:
 	. /sys/lib/git/common.rc
 	gitup
+	./secretcheck.rc . || exit 'secret scan failed; not staging'
 	git/add .
 
 remove:VQ:
@@ -87,6 +89,9 @@ query:VQ:
 		exit 'missing revision'
 	}
 	git/query $Q
+
+guard:VQ:
+	./secretcheck.rc .
 
 clean:VQ:
 	rm -f *.[$OS] [$OS].* *~ ,* *.tmp
