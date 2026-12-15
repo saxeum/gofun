@@ -16,7 +16,7 @@
 #	$OPENROUTER_API_KEY	the key; sourced from $home/lib/private/env if unset
 
 # Secrets: load the private env first, so an explicit caller value still wins.
-if (~ $OPENROUTER_API_KEY '') {
+if (~ $#OPENROUTER_API_KEY 0) {
 	. $home/lib/private/env
 }
 
@@ -24,9 +24,9 @@ if (~ $OPENROUTER_API_KEY '') {
 path=(/usr/glenda/bin $path)
 
 # Defaults (only if the caller did not set them).
-if (! ~ $ORCHAT_BIN '')		ORCHAT_BIN=/usr/glenda/bin/orchat
-if (! ~ $RUNBOOKS '')		RUNBOOKS=/usr/glenda/soper/runbooks
-if (! ~ $ORCHAT_LOG '')		ORCHAT_LOG=/tmp/orchat.log
+if (! ~ $#ORCHAT_BIN 1)		ORCHAT_BIN=/usr/glenda/bin/orchat
+if (! ~ $#RUNBOOKS 1)		RUNBOOKS=/usr/glenda/soper/runbooks
+if (! ~ $#ORCHAT_LOG 1)		ORCHAT_LOG=/tmp/orchat.log
 
 # Fail clearly if the binaries are missing, rather than with a bare exec error.
 for (b in $ORCHAT_BIN /usr/glenda/bin/posixrc /usr/glenda/bin/runbook) {
