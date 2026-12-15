@@ -172,7 +172,14 @@ use it -- a bash-shaped plan can translate perfectly and still be wrong here,
 because it names the wrong files ($HOSTNAME is unset, there is no /proc/self, no
 head/cut). Run the returned plan with run_rc VERBATIM; do not rewrite it. If the
 task has no runbook the tool says so (exit 4); then fall back to translate +
-run_rc. A runbook miss is honest: say you are improvising.`
+run_rc. A runbook miss is honest: say you are improvising.
+
+If you must PROVE which system you are on (e.g. "what OS is this?"), do not
+answer from memory and do not trust a bare hostname: read the evidence. On Plan 9
+there is no uname, no /etc/os-release, no /proc/version, no /proc/self -- their
+ABSENCE is the proof it is not Linux, not a failed command. Positive evidence:
+/dev/cputype, ls -d /dist/9front, ls -d /sys/src/9/pc64. There is a
+system_identity runbook; use it. Cite what you read, not what you recall.`
 
 // newTransport returns a Transport tuned for this agent.  DisableKeepAlives
 // avoids the common failure where a pooled connection was closed while the
