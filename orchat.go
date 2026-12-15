@@ -272,6 +272,8 @@ type request struct {
 	Stream        bool           `json:"stream"`
 	StreamOptions map[string]any `json:"stream_options,omitempty"`
 	Reasoning     *reasoning     `json:"reasoning,omitempty"`
+	Temperature   *float64       `json:"temperature,omitempty"`
+	Seed          *int           `json:"seed,omitempty"`
 }
 
 type tool struct {
@@ -399,9 +401,13 @@ func main() {
 	hideReason := flag.Bool("noreasoning", false, "hide the reasoning stream")
 	ascii := flag.Bool("ascii", true, "transliterate typographic Unicode to ASCII (for Plan 9 fonts); -ascii=false keeps raw UTF-8")
 	noexec := flag.Bool("noexec", false, "disable all tools (run_rc, edit, web_search)")
+	nosearch := flag.Bool("nosearch", false, "disable web_search (keeps run_rc and edit)")
+	temp := flag.Float64("temp", -1, "sampling temperature; -1 leaves it unset (OpenRouter default)")
+	seed := flag.Int("seed", -1, "sampling seed for reproducible runs; -1 leaves it unset")
 	logPath := flag.String("log", "", "append a structured session log to this file")
 	verbose := flag.Bool("v", false, "echo log lines to stderr too")
 	rounds := flag.Int("rounds", maxToolRounds, "max tool rounds per turn")
+	nudge := flag.Int("nudge", nudgeAt, "round at which to nudge the model to answer")
 	flag.Parse()
 
 	key := os.Getenv("OPENROUTER_API_KEY")
@@ -420,9 +426,22 @@ func main() {
 		fatal("bad -reasoning %q (want off|low|medium|high)", *effort)
 	}
 
+	var tempP *float64
+	if *temp >= 0 {
+		tempP = temp
+	}
+	var seedP *int
+	if *seed >= 0 {
+		seedP = seed
+	}
+
 	var tools []tool
 	if !*noexec {
-		tools = []tool{searchTool(), rcTool(), editTool()}
+		if *nosearch {
+			tools = []tool{rcTool(), editTool()}
+		} else {
+			tools = []tool{searchTool(), rcTool(), editTool()}
+		}
 	}
 	toASCII = *ascii
 
@@ -442,7 +461,7 @@ func main() {
 	if len(sinks) > 0 {
 		logOut = io.MultiWriter(sinks...)
 	}
-	logf("=== orchat start model=%q reasoning=%q tools=%v ascii=%v", *model, *effort, !*noexec, toASCII)
+	logf("=== orchat start model=%q reasoning=%q temp=%v seed=%v search=%v ascii=%v", *model, *effort, *temp, *seed, !*noexec && !*nosearch, toASCII)
 
 	show := func(s string) { // raw reasoning text (reasoning stream)
 		if !*hideReason && s != "" {
@@ -455,7 +474,7 @@ func main() {
 	if args := flag.Args(); len(args) > 0 {
 		history = append(history, msg{Role: "user", Content: strings.Join(args, " ")})
 		logf("USER %q", strings.Join(args, " "))
-		if _, err := converseHistory(key, *model, history, tools, reas, show, *rounds); err != nil {
+		if _, err := converseHistory(key, *model, history, tools, reas, tempP, seedP, show, *rounds, *nudge); err != nil {
 			fatal("%v", err)
 		}
 		fmt.Println()
@@ -483,7 +502,7 @@ func main() {
 		logf("USER %q", line)
 		before := len(history)
 		history = append(history, msg{Role: "user", Content: line})
-		history, err = converseHistory(key, *model, history, tools, reas, show, *rounds)
+		history, err = converseHistory(key, *model, history, tools, reas, tempP, seedP, show, *rounds, *nudge)
 		if err != nil {
 			logf("ERROR turn: %v", err)
 			fmt.Fprintf(os.Stderr, "orchat: %v\n", err)
@@ -547,7 +566,7 @@ func readMessage(in *bufio.Reader) (string, error) {
 
 // converseHistory runs one turn to completion (following tool calls) and
 // returns the updated history, ending with the assistant's final message.
-func converseHistory(key, model string, history []msg, tools []tool, reas *reasoning, show func(string), rounds int) ([]msg, error) {
+func converseHistory(key, model string, history []msg, tools []tool, reas *reasoning, temp *float64, seed *int, show func(string), rounds, nudgeAt int) ([]msg, error) {
 	first := true
 	nudged := false
 	seen := map[string]string{} // tool-call signature -> prior result
@@ -562,7 +581,7 @@ func converseHistory(key, model string, history []msg, tools []tool, reas *reaso
 		var m msg
 		var err error
 		for attempt := 1; ; attempt++ {
-			m, err = streamTurn(key, model, history, tools, reas, show)
+			m, err = streamTurn(key, model, history, tools, reas, temp, seed, show)
 			var re *retryableError
 			if err == nil || !errors.As(err, &re) || attempt >= 3 {
 				break
@@ -664,7 +683,7 @@ func trimHistory(history []msg) []msg {
 
 // streamTurn performs one streaming request and returns the assembled message.
 // Content is written to stdout as it arrives; reasoning to stderr via show.
-func streamTurn(key, model string, history []msg, tools []tool, reas *reasoning, show func(string)) (msg, error) {
+func streamTurn(key, model string, history []msg, tools []tool, reas *reasoning, temp *float64, seed *int, show func(string)) (msg, error) {
 	body, err := json.Marshal(request{
 		Model:         model,
 		Messages:      history,
@@ -672,6 +691,8 @@ func streamTurn(key, model string, history []msg, tools []tool, reas *reasoning,
 		Stream:        true,
 		StreamOptions: map[string]any{"include_usage": true},
 		Reasoning:     reas,
+		Temperature:   temp,
+		Seed:          seed,
 	})
 	if err != nil {
 		return msg{}, err
