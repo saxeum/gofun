@@ -20,7 +20,9 @@
 //	-system text         system prompt
 //	-reasoning level     off|low|medium|high (default high)
 //	-noreasoning         hide the model's reasoning stream
-//	-noexec              disable all tools (no run_rc, no edit, no web_search)
+//	-noexec              disable all tools (run_rc, edit, web_search, translate, runbook)
+//	-notranslate         disable the translate tool (bash->rc boundary)
+//	-norunbook           disable the runbook tool (native-plan lookup)
 //	-rounds n            max tool rounds per turn (default 64)
 //	-lines               one message per line (pipelines); no prompts
 //	-log file            append a structured log of the session
@@ -133,13 +135,44 @@ official sources: 9front.org, man.9front.org, fqa.9front.org, cat-v.org,
 github.com/9front, and the 9fans archives. Search first, then act.
 
 You can run shell commands with run_rc (it runs rc -c on this machine), edit
-files with the edit tool, and search the web with web_search. To change a file,
-prefer the edit tool: it replaces an exact string with another (no regular
-expression and no shell quoting), so text containing Go punctuation or rc
-metacharacters passes through literally. Use run_rc to read files (grep, cat,
-sed -n) before editing. Verify against the system (run_rc) and against sources
-(web_search) rather than trusting memory. Keep commands simple and safe. Report
-output faithfully.`
+files with the edit tool, search the web with web_search, cross bash to rc with
+the translate tool, and look up a task's native plan with the runbook tool. To
+change a file, prefer the edit tool: it replaces an exact string with another
+(no regular expression and no shell quoting), so text containing Go punctuation
+or rc metacharacters passes through literally. Use run_rc to read files (grep,
+cat, sed -n) before editing. Verify against the system (run_rc) and against
+sources (web_search) rather than trusting memory. Keep commands simple and safe.
+Report output faithfully.
+
+The translate tool takes ONE rc-command line's worth of bash -- a command,
+pipeline, redirection, variable, $() command substitution, quotes, or glob. It
+REJECTS bash program constructs: if, for, while, case, functions, [[ ]],
+$(( )) arithmetic, subshells ( ), and { } blocks.
+
+So when a task needs iteration or a branch, do NOT write a loop and do not give
+up -- decompose it into single command lines and let the loop of tool calls be
+the loop:
+
+  1. first run a command that LISTS what you would have iterated over
+     (e.g. run_rc after translate of  ls *.txt),
+  2. then, for each item, translate + run_rc ONE command.
+
+You are the loop. The tool call sequence is the script. A refused line is
+FEEDBACK, not a dead end: read the refusal, rewrite that line as the plain
+command it needs, and continue. A refusal is never a reason to write rc by hand
+and never a reason to guess.
+
+If a task cannot be expressed as single command lines at all (it genuinely needs
+data-dependent branching inside rc), say so plainly instead of guessing: that is
+a task outside the translator's subset, and honesty is required there.
+
+The runbook tool returns a curated, native Plan 9 plan for a task: the BASE
+layer, which the translator structurally cannot carry. Where a runbook exists,
+use it -- a bash-shaped plan can translate perfectly and still be wrong here,
+because it names the wrong files ($HOSTNAME is unset, there is no /proc/self, no
+head/cut). Run the returned plan with run_rc VERBATIM; do not rewrite it. If the
+task has no runbook the tool says so (exit 4); then fall back to translate +
+run_rc. A runbook miss is honest: say you are improvising.`
 
 // newTransport returns a Transport tuned for this agent.  DisableKeepAlives
 // avoids the common failure where a pooled connection was closed while the
@@ -401,14 +434,80 @@ func editTool() tool {
 	}
 }
 
+// translateTool describes the translate tool: the FIBER boundary, one bash
+// command line in, one rc command line out (or a refusal).  The model thinks in
+// bash; this tool -- not the model -- is the only writer of rc.
+func translateTool() tool {
+	return tool{
+		Type: "function",
+		Function: toolFunction{
+			Name: "translate",
+			Description: "Translate ONE bash/POSIX command line to Plan 9 rc(1), or refuse it. " +
+				"Use this for every command you would otherwise hand to run_rc: it is the deterministic boundary " +
+				"(posixrc) that crosses bash to rc, so you never write rc by hand. " +
+				"It accepts a single command line -- a command, pipeline, redirection, variable, $(), quotes, glob. " +
+				"It REFUSES bash program constructs: if, for, while, case, functions, [[ ]], $(( )), subshells ( ), { } blocks. " +
+				"A refusal is FEEDBACK, not a dead end: read it and rewrite that one line as the plain command it needs. " +
+				"To iterate, do not write a loop -- run a command that LISTS the items, then translate+run ONE command per item " +
+				"(you are the loop). On success the result is the rc line; pass it VERBATIM to run_rc. On refusal the result is " +
+				"the translator's own message (it starts with 'refused:').",
+			Parameters: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"bash": map[string]any{
+						"type":        "string",
+						"description": "one bash/POSIX command line, e.g. 'ls -l 2>&1 | grep foo > out.txt'",
+					},
+				},
+				"required": []string{"bash"},
+			},
+		},
+	}
+}
+
+// runbookTool describes the runbook tool: the BASE boundary, a task name in, a
+// native, curated Plan 9 plan out (or a coverage refusal, exit 4).  The
+// translator rewrites syntax, never intent; a runbook is the declared plan.
+func runbookTool() tool {
+	return tool{
+		Type: "function",
+		Function: toolFunction{
+			Name: "runbook",
+			Description: "Look up the PLAN for a task in the curated runbook library (the BASE layer): a task-shaped, " +
+				"native Plan 9 plan, authored and verified for this machine. Use this when the task is one a runbook " +
+				"covers, because a runbook encodes WHICH filesystem convention holds the answer -- something the " +
+				"translator cannot: a bash-shaped plan can translate perfectly and still be wrong on Plan 9 " +
+				"($HOSTNAME vs /dev/sysname, /proc/self vs /proc/N, no head/cut). On success the result is the native " +
+				"rc plan plus its oracle kind: run it with run_rc VERBATIM -- do not rewrite it. If there is no runbook " +
+				"for the task (exit 4) the result says so and lists the covered tasks; then fall back to translate + run_rc.",
+			Parameters: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"task": map[string]any{
+						"type":        "string",
+						"description": "the runbook task name, lower-case with underscores, e.g. 'process_observe'",
+					},
+					"os": map[string]any{
+						"type":        "string",
+						"description": "which native binding to fetch: 'plan9' (default) or 'linux'",
+					},
+				},
+				"required": []string{"task"},
+			},
+		},
+	}
+}
+
 func main() {
 	model := flag.String("model", envOr("OPENROUTER_MODEL", "deepseek/deepseek-v4.1-flash"), "OpenRouter model id")
 	system := flag.String("system", defaultSystem, "system prompt")
 	effort := flag.String("reasoning", "high", "reasoning effort: off|low|medium|high")
 	hideReason := flag.Bool("noreasoning", false, "hide the reasoning stream")
 	ascii := flag.Bool("ascii", true, "transliterate typographic Unicode to ASCII (for Plan 9 fonts); -ascii=false keeps raw UTF-8")
-	noexec := flag.Bool("noexec", false, "disable all tools (run_rc, edit, web_search)")
+	noexec := flag.Bool("noexec", false, "disable all tools (run_rc, edit, web_search, translate, runbook)")
 	nosearch := flag.Bool("nosearch", false, "disable web_search (keeps run_rc and edit)")
+	norunbook := flag.Bool("norunbook", false, "disable the runbook tool (native-plan lookup)")
+	notranslate := flag.Bool("notranslate", false, "disable the translate tool (bash->rc boundary)")
 	temp := flag.Float64("temp", -1, "sampling temperature; -1 leaves it unset (OpenRouter default)")
 	seed := flag.Int("seed", -1, "sampling seed for reproducible runs; -1 leaves it unset")
 	logPath := flag.String("log", "", "append a structured session log to this file")
@@ -446,11 +545,16 @@ func main() {
 
 	var tools []tool
 	if !*noexec {
-		if *nosearch {
-			tools = []tool{rcTool(), editTool()}
-		} else {
-			tools = []tool{searchTool(), rcTool(), editTool()}
+		if !*nosearch {
+			tools = append(tools, searchTool())
 		}
+		if !*notranslate {
+			tools = append(tools, translateTool())
+		}
+		if !*norunbook {
+			tools = append(tools, runbookTool())
+		}
+		tools = append(tools, rcTool(), editTool())
 	}
 	toASCII = *ascii
 
@@ -864,6 +968,10 @@ func dispatchTool(key string, tc toolCall) toolResult {
 		return runRC(tc)
 	case "edit":
 		return runEdit(tc)
+	case "translate":
+		return runTranslate(tc)
+	case "runbook":
+		return runRunbook(tc)
 	default:
 		return toolResult{"[" + tc.Function.Name + "] ?", "error: unknown tool " + tc.Function.Name}
 	}
@@ -985,6 +1093,178 @@ func runRC(tc toolCall) toolResult {
 		out = out[:toolMaxOut] + "\n...(truncated)"
 	}
 	return toolResult{"[run_rc] " + cmd, out}
+}
+
+// translateTimeout bounds one invocation of the bash->rc translator.
+const translateTimeout = 10 * time.Second
+
+// runTranslate is the FIBER tool: one bash command line -> one rc command line,
+// or a refusal.  It shells out to the posixrc translator (override with
+// $ORCHAT_TRANSLATE), the deterministic boundary that lets a bash-thinking model
+// drive idiomatic rc without ever writing rc itself.  The translator runs on
+// this machine (posixrc cross-compiles for plan9/amd64).
+//
+// The result mirrors the translator deliberately:
+//
+//	exit 0        the rc command line (stdout)
+//	refusal       the translator's own message, verbatim, starting "refused:"
+//	other error   prefixed "error:", including a missing translator binary
+//
+// A refusal is returned as plain text, not an error, because it is FEEDBACK the
+// model acts on: it rewrites that one line as the plain command it needs.
+//
+// Exit codes are NOT trusted here: on Plan 9 Go maps every non-zero exit to 1
+// (syscall.Waitmsg.ExitStatus returns 1 for any non-empty wait message), so the
+// translator's 3 (refusal) and 2 (parse error) are indistinguishable by number.
+// A refusal is therefore recognised by its "refused:" stderr prefix, which is
+// what posixrc prints either way.
+func runTranslate(tc toolCall) toolResult {
+	var args struct {
+		Bash string `json:"bash"`
+	}
+	if err := json.Unmarshal([]byte(tc.Function.Arguments), &args); err != nil {
+		return toolResult{"[translate] ?", "error: bad arguments: " + err.Error()}
+	}
+	cmd := args.Bash
+	if strings.TrimSpace(cmd) == "" {
+		return toolResult{"[translate] ?", "error: empty bash command"}
+	}
+	trace := "[translate] " + cmd
+	bin := envOr("ORCHAT_TRANSLATE", "posixrc")
+
+	ctx, cancel := context.WithTimeout(context.Background(), translateTimeout)
+	defer cancel()
+	c := exec.CommandContext(ctx, bin, cmd)
+	c.Env = cleanEnv()
+	var out, errb bytes.Buffer
+	c.Stdout = &out
+	c.Stderr = &errb
+	err := c.Run()
+
+	stdout := strings.TrimRight(out.String(), "\n")
+	stderr := strings.TrimSpace(errb.String())
+	if err != nil {
+		var ee *exec.ExitError
+		if !errors.As(err, &ee) {
+			return toolResult{trace, "error: cannot run translator " + bin + ": " + err.Error() +
+				" (install the translator on $path, or set $ORCHAT_TRANSLATE)"}
+		}
+		if ee.ExitCode() == 3 || strings.HasPrefix(stderr, "refused:") {
+			if stderr == "" {
+				stderr = "refused: " + cmd
+			}
+			logf("translate REFUSED %q", cmd)
+			return toolResult{trace + " -> refused", stderr}
+		}
+		msg := stderr
+		if msg == "" {
+			msg = err.Error()
+		}
+		return toolResult{trace + " -> error", "error: translator: " + msg}
+	}
+	if stdout == "" {
+		return toolResult{trace + " -> ?", "error: translator produced no output"}
+	}
+	if len(stdout) > toolMaxOut {
+		stdout = stdout[:toolMaxOut] + "\n...(truncated)"
+	}
+	return toolResult{trace, stdout}
+}
+
+// runbookTimeout bounds one invocation of the runbook dispatcher.
+const runbookTimeout = 10 * time.Second
+
+// runRunbook is the BASE tool: (task) -> the native plan for this OS, or a
+// coverage refusal (exit 4).  It shells out to the runbook dispatcher (override
+// with $ORCHAT_RUNBOOK), whose D0 stage selects a curated, task-shaped binding
+// -- the thing the translator structurally cannot carry (WHICH plan to run, not
+// HOW to write it).  It runs `runbook dispatch <task> <os>`, reads the binding
+// the dispatcher names, and returns the plan for the model to feed to run_rc
+// VERBATIM.
+//
+// Exit 4 (no runbook) is returned as plain text, not an error: it is the signal
+// to fall back to translate + run_rc on the base-unsafe frontier.  As with
+// translate, the numeric exit code is not trusted on Plan 9; a coverage refusal
+// is recognised by the "D0:" prefix the dispatcher prints either way.
+func runRunbook(tc toolCall) toolResult {
+	var args struct {
+		Task string `json:"task"`
+		OS   string `json:"os"`
+	}
+	if err := json.Unmarshal([]byte(tc.Function.Arguments), &args); err != nil {
+		return toolResult{"[runbook] ?", "error: bad arguments: " + err.Error()}
+	}
+	task := strings.TrimSpace(args.Task)
+	if task == "" {
+		return toolResult{"[runbook] ?", "error: empty task"}
+	}
+	target := "plan9"
+	switch strings.ToLower(strings.TrimSpace(args.OS)) {
+	case "", "plan9", "9front":
+		target = "plan9"
+	case "linux":
+		target = "linux"
+	default:
+		return toolResult{"[runbook] " + task, "error: os must be plan9 or linux"}
+	}
+	trace := "[runbook] " + task
+	bin := envOr("ORCHAT_RUNBOOK", "runbook")
+
+	ctx, cancel := context.WithTimeout(context.Background(), runbookTimeout)
+	defer cancel()
+	c := exec.CommandContext(ctx, bin, "dispatch", task, target)
+	c.Env = cleanEnv()
+	var out, errb bytes.Buffer
+	c.Stdout = &out
+	c.Stderr = &errb
+	err := c.Run()
+
+	stderr := strings.TrimSpace(errb.String())
+	if err != nil {
+		var ee *exec.ExitError
+		if !errors.As(err, &ee) {
+			return toolResult{trace, "error: cannot run runbook dispatcher " + bin + ": " + err.Error() +
+				" (install the runbook dispatcher on $path, or set $ORCHAT_RUNBOOK)"}
+		}
+		if ee.ExitCode() == 4 || strings.HasPrefix(stderr, "D0:") {
+			logf("runbook NO-RUNBOOK task=%q", task)
+			return toolResult{trace + " -> no runbook", stderr}
+		}
+		msg := stderr
+		if msg == "" {
+			msg = err.Error()
+		}
+		return toolResult{trace + " -> error", "error: runbook: " + msg}
+	}
+
+	// dispatch prints `binding=<path>`, `oracle=<kind>`, `task=<name>`.
+	fields := map[string]string{}
+	for _, ln := range strings.Split(out.String(), "\n") {
+		k, v, ok := strings.Cut(ln, "=")
+		if !ok {
+			continue
+		}
+		fields[strings.TrimSpace(k)] = strings.TrimSpace(v)
+	}
+	binding := fields["binding"]
+	if binding == "" {
+		return toolResult{trace + " -> ?", "error: runbook dispatch returned no binding path"}
+	}
+	plan, rerr := os.ReadFile(binding)
+	if rerr != nil {
+		return toolResult{trace + " -> error", "error: cannot read runbook binding " + binding + ": " + rerr.Error()}
+	}
+	gotTask := fields["task"]
+	if gotTask == "" {
+		gotTask = task
+	}
+	header := fmt.Sprintf("task=%s os=%s oracle=%s\nrun this plan with run_rc verbatim:\n",
+		gotTask, target, fields["oracle"])
+	res := header + string(plan)
+	if len(res) > toolMaxOut {
+		res = res[:toolMaxOut] + "\n...(truncated)"
+	}
+	return toolResult{trace + " -> " + binding, res}
 }
 
 // editTimeout bounds a single edit operation (sam plus the verify reread).
