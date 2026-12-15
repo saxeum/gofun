@@ -50,7 +50,14 @@ import (
 	"unicode/utf8"
 )
 
-const endpoint = "https://openrouter.ai/api/v1/chat/completions"
+// endpoint is the OpenAI-compatible chat-completions URL.  It defaults to
+// OpenRouter but can be pointed at any compatible server -- a local mlx_lm.server
+// (http://127.0.0.1:8080/v1) for on-device evaluation, a fine-tune behind
+// OpenRouter Private Endpoints, or a self-hosted vLLM/Ollama.  Override with
+// $ORCHAT_API_BASE.
+const defaultEndpoint = "https://openrouter.ai/api/v1/chat/completions"
+
+var endpoint = envOr("ORCHAT_API_BASE", defaultEndpoint)
 
 // maxToolRounds is the default bound on tool-call rounds per turn.
 const maxToolRounds = 64
@@ -411,8 +418,10 @@ func main() {
 	flag.Parse()
 
 	key := os.Getenv("OPENROUTER_API_KEY")
-	if key == "" {
-		fatal("$OPENROUTER_API_KEY is empty")
+	// A local mlx_lm.server (or similar) ignores the key; only demand one when
+	// we are actually talking to OpenRouter, so on-device eval needs no secret.
+	if key == "" && endpoint == defaultEndpoint {
+		fatal("$OPENROUTER_API_KEY is empty (or set $ORCHAT_API_BASE for a keyless local server)")
 	}
 
 	var reas *reasoning
