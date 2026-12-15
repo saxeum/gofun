@@ -113,7 +113,21 @@ away from destructive commands, secrets in `#d`/`/env`, and the network.
 	ORCHAT_SAM           sam(1) used by the edit tool
 
 Flags override defaults: `-model`, `-system`, `-reasoning`, `-noexec`,
-`-nosearch`, `-notranslate`, `-norunbook`, `-rounds`, `-temp`, `-seed`.
+`-nosearch`, `-notranslate`, `-norunbook`, `-rounds`, `-temp`, `-seed`, `-log`.
+
+## Launching on the guest: orchat.rc
+
+`orchat.rc` (repo root) is the launcher for the guest. It loads
+`$home/lib/private/env`, puts `/usr/glenda/bin` on `$path` (where `posixrc` and
+`runbook` live), sets `$RUNBOOKS`, checks the binaries exist, and runs orchat.
+
+	rc /path/to/orchat.rc "your task here"     # one-shot
+	rc /path/to/orchat.rc                      # interactive
+
+It **always passes `-log`** (default `/tmp/orchat.log`, override `$ORCHAT_LOG`),
+so every session is kept and can be read back -- the tool `logf` lines (USER,
+round, tool, REFUSED, D0) are the session record. Override the binary with
+`$ORCHAT_BIN` (default `/usr/glenda/bin/orchat`).
 
 ## rc(1) gotchas (9front)
 

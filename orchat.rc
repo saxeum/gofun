@@ -1,0 +1,41 @@
+#!/bin/rc
+# orchat.rc -- launcher for orchat on 9front, with the tools it needs on $path
+# and a session log that is kept.  Run it in the guest (or over the channel):
+#
+#	rc /path/to/orchat.rc "your task here"
+#	rc /path/to/orchat.rc			# interactive
+#
+# Everything is overridable by environment so the launcher is not tied to one
+# machine's layout:
+#
+#	$ORCHAT_BIN		orchat binary		(default /usr/glenda/bin/orchat)
+#	$ORCHAT_TRANSLATE	translator		(default posixrc, on $path)
+#	$ORCHAT_RUNBOOK		runbook dispatcher	(default runbook, on $path)
+#	$RUNBOOKS		runbook library root	(default /usr/glenda/soper/runbooks)
+#	$ORCHAT_LOG		session log		(default /tmp/orchat.log)
+#	$OPENROUTER_API_KEY	the key; sourced from $home/lib/private/env if unset
+
+# Secrets: load the private env first, so an explicit caller value still wins.
+if (~ $#OPENROUTER_API_KEY 0) {
+	. $home/lib/private/env
+}
+
+# The tool binaries live in /usr/glenda/bin, which is not on the default $path.
+path=(/usr/glenda/bin $path)
+
+# Defaults (only if the caller did not set them).
+if (! ~ $#ORCHAT_BIN 1)		ORCHAT_BIN=/usr/glenda/bin/orchat
+if (! ~ $#RUNBOOKS 1)		RUNBOOKS=/usr/glenda/soper/runbooks
+if (! ~ $#ORCHAT_LOG 1)		ORCHAT_LOG=/tmp/orchat.log
+
+# Fail clearly if the binaries are missing, rather than with a bare exec error.
+for (b in $ORCHAT_BIN /usr/glenda/bin/posixrc /usr/glenda/bin/runbook) {
+	if (! test -x $b) {
+		echo 'orchat.rc: not executable: '^$b >[1=2]
+		echo 'orchat.rc: install it (hget http://10.0.2.2:8099/<name> from the host)' >[1=2]
+		exit 1
+	}
+}
+
+# Always keep a session log: -log appends, so successive runs accumulate.
+exec $ORCHAT_BIN -log $ORCHAT_LOG $*
